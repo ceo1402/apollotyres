@@ -35,9 +35,10 @@ out/
 *.sqlite
 *.sqlite3
 
-# Logs
-logs/
-*.log
+# Logs (keep directory, ignore contents)
+logs/*.log
+logs/*.log.*
+!logs/.gitkeep
 
 # Environment
 .env

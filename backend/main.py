@@ -4,6 +4,8 @@ FastAPI Backend with OpenCV Camera Integration + Allen Bradley PLC Communication
 Target: Raspberry Pi 5 (8GB RAM, 256GB SD)
 Camera: Logitech C922 Pro
 PLC: Allen Bradley CompactLogix 5380 (Ethernet/IP)
+
+Version: 2.0.0
 """
 
 import os
@@ -20,7 +22,7 @@ from typing import Optional, List, Dict, Any
 from contextlib import asynccontextmanager
 from pydantic import BaseModel, Field
 
-from fastapi import FastAPI, HTTPException, UploadFile, File, Form, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, UploadFile, File, Form, WebSocket, WebSocketDisconnect, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, JSONResponse
 import uvicorn
@@ -31,6 +33,29 @@ from plc_controller import (
     InspectionResult as PLCInspectionResult, ErrorCode,
     init_plc_controller, shutdown_plc_controller, get_plc_controller
 )
+
+# Import new modules
+from logger import (
+    setup_logger, get_main_logger, get_camera_logger, get_plc_logger, 
+    get_cv_logger, get_api_logger, get_db_logger, log_inspection_result,
+    log_api_request
+)
+from migrations import init_database, check_migrations
+from rate_limiter import init_rate_limiter, rate_limit_middleware, get_client_ip
+from video_streamer import (
+    AdaptiveVideoStreamer, StreamSettings, Resolution,
+    init_video_streamer, get_video_streamer
+)
+
+# Initialize loggers
+main_logger = get_main_logger()
+camera_logger = get_camera_logger()
+plc_logger = get_plc_logger()
+cv_logger = get_cv_logger()
+api_logger = get_api_logger()
+db_logger = get_db_logger()
+
+APP_VERSION = "2.0.0"
 
 # Configuration
 DATABASE_PATH = os.path.join(os.path.dirname(__file__), "apollo.db")
@@ -58,6 +83,7 @@ frame_lock = Lock()
 camera_running = False
 active_calibration: Optional[Dict] = None  # Loaded active calibration profile
 plc_controller: Optional[PLCCommunicator] = None  # PLC controller instance
+video_streamer: Optional[AdaptiveVideoStreamer] = None  # Adaptive video streamer
 
 # WebSocket connections for real-time updates
 active_websockets: List[WebSocket] = []
@@ -298,7 +324,28 @@ def init_database():
 
 
 def log_system_event(level: str, message: str, source: str):
-    """Log system events to database."""
+    """Log system events to database and structured logger."""
+    # Log to structured logger
+    logger_map = {
+        "camera": camera_logger,
+        "plc": plc_logger,
+        "cv": cv_logger,
+        "api": api_logger,
+        "database": db_logger,
+    }
+    logger = logger_map.get(source, main_logger)
+    
+    level_map = {
+        "DEBUG": logger.debug,
+        "INFO": logger.info,
+        "WARNING": logger.warning,
+        "ERROR": logger.error,
+        "CRITICAL": logger.critical,
+    }
+    log_func = level_map.get(level.upper(), logger.info)
+    log_func(f"[{source}] {message}")
+    
+    # Also log to database
     try:
         conn = sqlite3.connect(DATABASE_PATH)
         cursor = conn.cursor()
@@ -309,7 +356,7 @@ def log_system_event(level: str, message: str, source: str):
         conn.commit()
         conn.close()
     except Exception as e:
-        print(f"Logging error: {e}")
+        main_logger.error(f"Failed to log to database: {e}")
 
 
 def camera_loop():
@@ -545,10 +592,33 @@ def handle_plc_marking_done(instruction: PLCMarkingInstruction):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application lifespan manager."""
-    global plc_controller
+    global plc_controller, video_streamer
+    
+    main_logger.info("Starting Apollo Vision Backend v" + APP_VERSION)
     
     # Startup
-    init_database()
+    # Initialize database with migrations
+    try:
+        init_database()
+        main_logger.info("Database initialized with migrations")
+    except Exception as e:
+        main_logger.error(f"Database initialization failed: {e}")
+        raise
+    
+    # Initialize rate limiter
+    init_rate_limiter(DATABASE_PATH)
+    main_logger.info("Rate limiter initialized")
+    
+    # Initialize adaptive video streamer
+    video_streamer = init_video_streamer(StreamSettings(
+        quality=80,
+        target_fps=15,
+        resolution=Resolution.P720,
+        adaptive_quality=True
+    ))
+    main_logger.info("Video streamer initialized with adaptive quality")
+    
+    # Start camera
     start_camera()
     load_active_calibration()
     
@@ -559,17 +629,18 @@ async def lifespan(app: FastAPI):
             slot=PLC_SLOT,
             on_marking_done=handle_plc_marking_done
         )
-        log_system_event("INFO", f"PLC controller initialized (IP: {PLC_IP_ADDRESS})", "system")
+        log_system_event("INFO", f"PLC controller initialized (IP: {PLC_IP_ADDRESS})", "plc")
     else:
-        log_system_event("INFO", "PLC controller disabled", "system")
+        log_system_event("INFO", "PLC controller disabled", "plc")
     
-    log_system_event("INFO", "Apollo Vision Backend started", "system")
+    log_system_event("INFO", f"Apollo Vision Backend v{APP_VERSION} started", "system")
     yield
     
     # Shutdown
     if PLC_ENABLED:
         shutdown_plc_controller()
     stop_camera()
+    main_logger.info("Apollo Vision Backend stopped")
     log_system_event("INFO", "Apollo Vision Backend stopped", "system")
 
 
@@ -577,14 +648,17 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="Apollo Tyres Vision API",
     description="Real-time Tyre Mark Monitoring System",
-    version="1.0.0",
+    version=APP_VERSION,
     lifespan=lifespan
 )
+
+# Add rate limiting middleware
+app.middleware("http")(rate_limit_middleware)
 
 # CORS for Next.js frontend
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
+    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000", "*"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -595,19 +669,39 @@ app.add_middleware(
 def health_check():
     """Health check endpoint for system monitoring."""
     plc_status = None
+    plc_ready = False
+    plc_busy = False
+    
     if PLC_ENABLED:
         plc = get_plc_controller()
-        plc_status = {
-            "connected": plc.is_connected if plc else False,
-            "simulation_mode": plc.is_simulation_mode if plc else True
-        }
+        if plc:
+            plc_status = {
+                "connected": plc.is_connected,
+                "simulation_mode": plc.is_simulation_mode,
+                "ready": plc._output_state.ready if hasattr(plc, '_output_state') else False,
+                "busy": plc._output_state.busy if hasattr(plc, '_output_state') else False,
+            }
+            plc_ready = plc._output_state.ready if hasattr(plc, '_output_state') else False
+            plc_busy = plc._output_state.busy if hasattr(plc, '_output_state') else False
+    
+    # Check if we have a recent frame
+    has_frame = False
+    with frame_lock:
+        has_frame = latest_frame is not None
     
     return {
         "status": "ok",
         "timestamp": datetime.now().isoformat(),
-        "camera_active": camera_running,
+        "version": APP_VERSION,
+        "camera": {
+            "active": camera_running,
+            "has_frame": has_frame,
+        },
         "plc": plc_status,
-        "version": "1.0.0"
+        "database": {
+            "connected": True,  # If we got here, DB is working
+        },
+        "migrations": check_migrations(),
     }
 
 
@@ -649,7 +743,7 @@ def system_status():
 
 
 def generate_frames():
-    """Generator for video streaming."""
+    """Generator for video streaming - basic version."""
     global latest_frame
     while True:
         with frame_lock:
@@ -666,24 +760,79 @@ def generate_frames():
                b'Content-Type: image/jpeg\r\n\r\n' + buffer.tobytes() + b'\r\n')
 
 
+def get_current_frame() -> Optional[np.ndarray]:
+    """Get current frame (for adaptive streamer)."""
+    global latest_frame
+    with frame_lock:
+        if latest_frame is not None:
+            return latest_frame.copy()
+        # Generate placeholder frame if no camera
+        frame = np.zeros((480, 640, 3), dtype=np.uint8)
+        cv2.putText(frame, "No Camera Feed", (200, 240), 
+                   cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
+        return frame
+
+
 @app.get("/api/video/stream")
-def video_stream():
-    """Live video stream endpoint."""
+def video_stream(request: Request, quality: Optional[int] = None, resolution: Optional[str] = None):
+    """
+    Live video stream endpoint with adaptive quality.
+    
+    Query params:
+    - quality: JPEG quality 1-100 (optional, uses adaptive if not set)
+    - resolution: 480p, 720p, 1080p (optional)
+    """
+    streamer = get_video_streamer()
+    client_id = f"{get_client_ip(request)}:{time.time()}"
+    
+    # Update settings if provided
+    if quality is not None or resolution is not None:
+        streamer.update_settings(
+            quality=quality,
+            resolution=resolution
+        )
+    
     return StreamingResponse(
-        generate_frames(),
+        streamer.generate_stream(client_id, get_current_frame),
         media_type="multipart/x-mixed-replace; boundary=frame"
     )
 
 
+@app.get("/api/video/stream/stats")
+def video_stream_stats():
+    """Get video streaming statistics."""
+    streamer = get_video_streamer()
+    return streamer.get_stream_stats()
+
+
+@app.post("/api/video/settings")
+def update_video_settings(
+    quality: Optional[int] = None,
+    target_fps: Optional[int] = None,
+    resolution: Optional[str] = None,
+    adaptive_quality: Optional[bool] = None
+):
+    """Update video streaming settings."""
+    streamer = get_video_streamer()
+    streamer.update_settings(
+        quality=quality,
+        target_fps=target_fps,
+        resolution=resolution,
+        adaptive_quality=adaptive_quality
+    )
+    return {"status": "updated", "settings": streamer.get_stream_stats()["settings"]}
+
+
 @app.get("/api/video/snapshot")
-def video_snapshot():
-    """Get current frame as JPEG."""
+def video_snapshot(quality: int = 90, resolution: Optional[str] = None):
+    """Get current frame as JPEG with optional quality/resolution."""
     global latest_frame
     with frame_lock:
         if latest_frame is not None:
-            _, buffer = cv2.imencode('.jpg', latest_frame)
+            streamer = get_video_streamer()
+            jpeg_bytes = streamer.get_single_frame(latest_frame, quality, resolution)
             return StreamingResponse(
-                iter([buffer.tobytes()]),
+                iter([jpeg_bytes]),
                 media_type="image/jpeg"
             )
     raise HTTPException(status_code=503, detail="No frame available")

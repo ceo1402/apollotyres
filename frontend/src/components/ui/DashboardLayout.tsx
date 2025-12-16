@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import Sidebar from './Sidebar';
+import { HealthProvider, OfflineBanner, ConnectionStatus } from '@/hooks/useHealth';
 
 interface DashboardLayoutProps {
   children: React.ReactNode;
@@ -37,11 +38,14 @@ export default function DashboardLayout({ children }: DashboardLayoutProps) {
   }
 
   return (
-    <div className="flex h-screen bg-[#0a0a0a] overflow-hidden">
-      <Sidebar onLogout={handleLogout} />
-      <main className="flex-1 overflow-hidden">
-        {children}
-      </main>
-    </div>
+    <HealthProvider>
+      <div className="flex h-screen bg-[#0a0a0a] overflow-hidden">
+        <OfflineBanner />
+        <Sidebar onLogout={handleLogout} />
+        <main className="flex-1 overflow-hidden pt-0">
+          {children}
+        </main>
+      </div>
+    </HealthProvider>
   );
 }
