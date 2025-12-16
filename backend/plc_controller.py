@@ -153,6 +153,7 @@ class PLCTagDefinitions:
     CHANNEL = "VisionSystem_Channel"             # INT
     MARK_ANGLE = "VisionSystem_MarkAngle"        # REAL
     MARK_TIME = "VisionSystem_MarkTime"          # INT
+    SYSTEM_RESET = "VisionSystem_SystemReset"    # BOOL (reset signal from PLC)
     
     # Output tags (IoT System → PLC)
     READY = "VisionSystem_Ready"                 # BOOL
@@ -175,7 +176,8 @@ class PLCTagDefinitions:
             cls.MARKING_DONE,
             cls.CHANNEL,
             cls.MARK_ANGLE,
-            cls.MARK_TIME
+            cls.MARK_TIME,
+            cls.SYSTEM_RESET
         ]
     
     @classmethod
@@ -203,7 +205,8 @@ class PLCTagDefinitions:
             cls.MARKING_DONE: "BOOL",
             cls.CHANNEL: "INT",
             cls.MARK_ANGLE: "REAL",
-            cls.MARK_TIME: "INT"
+            cls.MARK_TIME: "INT",
+            cls.SYSTEM_RESET: "BOOL"
         }
     
     @classmethod

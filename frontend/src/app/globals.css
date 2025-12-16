@@ -1,0 +1,143 @@
+@import "tailwindcss";
+
+:root {
+  --background: #0a0a0a;
+  --foreground: #ededed;
+  --apollo-red: #e31837;
+  --apollo-red-dark: #b8132c;
+  --apollo-gray: #1a1a1a;
+  --apollo-gray-light: #2a2a2a;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+}
+
+body {
+  background: var(--background);
+  color: var(--foreground);
+  font-family: Arial, Helvetica, sans-serif;
+}
+
+.btn-apollo {
+  background: linear-gradient(135deg, var(--apollo-red) 0%, var(--apollo-red-dark) 100%);
+  transition: all 0.3s ease;
+}
+
+.btn-apollo:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 10px 40px rgba(227, 24, 55, 0.3);
+}
+
+.glass-card {
+  background: rgba(26, 26, 26, 0.8);
+  backdrop-filter: blur(20px);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.gradient-text {
+  background: linear-gradient(135deg, #fff 0%, #ccc 100%);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  background-clip: text;
+}
+
+@keyframes pulse-glow {
+  0%, 100% { box-shadow: 0 0 20px rgba(227, 24, 55, 0.3); }
+  50% { box-shadow: 0 0 40px rgba(227, 24, 55, 0.5); }
+}
+
+.pulse-glow {
+  animation: pulse-glow 2s ease-in-out infinite;
+}
+
+@keyframes icon-float {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-2px); }
+}
+
+.icon-container {
+  position: relative;
+}
+
+.icon-container::before {
+  content: '';
+  position: absolute;
+  inset: -2px;
+  border-radius: 14px;
+  background: linear-gradient(135deg, rgba(227, 24, 55, 0.4), transparent, rgba(227, 24, 55, 0.2));
+  opacity: 0;
+  transition: opacity 0.3s ease;
+}
+
+.icon-container:hover::before {
+  opacity: 1;
+}
+
+.icon-glow {
+  filter: drop-shadow(0 0 8px rgba(227, 24, 55, 0.4));
+}
+
+.custom-scrollbar::-webkit-scrollbar {
+  width: 6px;
+}
+
+.custom-scrollbar::-webkit-scrollbar-track {
+  background: #1a1a1a;
+  border-radius: 3px;
+}
+
+.custom-scrollbar::-webkit-scrollbar-thumb {
+  background: #333;
+  border-radius: 3px;
+}
+
+.custom-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: #444;
+}
+
+/* Custom slider styling */
+.slider-apollo {
+  -webkit-appearance: none;
+  appearance: none;
+  background: #333;
+  border-radius: 9999px;
+}
+
+.slider-apollo::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: linear-gradient(135deg, #e31837 0%, #ff6b35 100%);
+  cursor: pointer;
+  border: 2px solid #fff;
+  box-shadow: 0 2px 8px rgba(227, 24, 55, 0.5);
+  transition: transform 0.2s ease;
+}
+
+.slider-apollo::-webkit-slider-thumb:hover {
+  transform: scale(1.1);
+}
+
+.slider-apollo::-moz-range-thumb {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: linear-gradient(135deg, #e31837 0%, #ff6b35 100%);
+  cursor: pointer;
+  border: 2px solid #fff;
+  box-shadow: 0 2px 8px rgba(227, 24, 55, 0.5);
+}
+
+.slider-apollo:focus {
+  outline: none;
+}
+
+.slider-apollo:focus::-webkit-slider-thumb {
+  box-shadow: 0 0 0 4px rgba(227, 24, 55, 0.2);
+}
