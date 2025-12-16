@@ -42,9 +42,9 @@ from logger import (
 )
 from migrations import init_database, check_migrations
 from rate_limiter import init_rate_limiter, rate_limit_middleware, get_client_ip
-from video_streamer import (
-    AdaptiveVideoStreamer, StreamSettings, Resolution,
-    init_video_streamer, get_video_streamer
+from camera_capture import (
+    TriggeredCameraCapture, CaptureResult, CaptureStatus,
+    init_camera, get_camera, capture_image
 )
 
 # Initialize loggers
@@ -55,16 +55,15 @@ cv_logger = get_cv_logger()
 api_logger = get_api_logger()
 db_logger = get_db_logger()
 
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.1.0"
 
 # Configuration
 DATABASE_PATH = os.path.join(os.path.dirname(__file__), "apollo.db")
 UPLOADS_PATH = os.path.join(os.path.dirname(__file__), "uploads")
 CAPTURES_PATH = os.path.join(os.path.dirname(__file__), "captures")
-CAMERA_INDEX = 0  # Logitech C922 Pro
+CAMERA_INDEX = int(os.environ.get('CAMERA_INDEX', '0'))
 FRAME_WIDTH = 1920
 FRAME_HEIGHT = 1080
-FPS = 30
 
 # PLC Configuration from environment
 PLC_IP_ADDRESS = os.environ.get('PLC_IP_ADDRESS', '192.168.1.100')
@@ -77,13 +76,14 @@ os.makedirs(os.path.join(UPLOADS_PATH, "samples"), exist_ok=True)
 os.makedirs(os.path.join(UPLOADS_PATH, "reference"), exist_ok=True)
 os.makedirs(CAPTURES_PATH, exist_ok=True)
 
-# Global state
-latest_frame: Optional[np.ndarray] = None
-frame_lock = Lock()
-camera_running = False
+# Global state - NO continuous video capture
+# We use triggered single-image capture instead
+last_captured_image: Optional[np.ndarray] = None  # Last captured image for dashboard display
+last_capture_time: Optional[datetime] = None
+image_lock = Lock()
 active_calibration: Optional[Dict] = None  # Loaded active calibration profile
 plc_controller: Optional[PLCCommunicator] = None  # PLC controller instance
-video_streamer: Optional[AdaptiveVideoStreamer] = None  # Adaptive video streamer
+triggered_camera: Optional[TriggeredCameraCapture] = None  # Triggered capture camera
 
 # WebSocket connections for real-time updates
 active_websockets: List[WebSocket] = []
@@ -359,48 +359,53 @@ def log_system_event(level: str, message: str, source: str):
         main_logger.error(f"Failed to log to database: {e}")
 
 
-def camera_loop():
-    """Background thread for continuous camera capture - prevents deadlocks."""
-    global latest_frame, camera_running
+def init_triggered_camera():
+    """Initialize the triggered camera capture system."""
+    global triggered_camera
+    triggered_camera = init_camera(
+        camera_index=CAMERA_INDEX,
+        frame_width=FRAME_WIDTH,
+        frame_height=FRAME_HEIGHT
+    )
     
-    cap = cv2.VideoCapture(CAMERA_INDEX)
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, FRAME_WIDTH)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_HEIGHT)
-    cap.set(cv2.CAP_PROP_FPS, FPS)
+    # Test camera on startup
+    test_result = triggered_camera.test_camera()
+    if test_result["available"]:
+        log_system_event("INFO", f"Camera initialized: {test_result['actual_resolution']}", "camera")
+    else:
+        log_system_event("ERROR", f"Camera not available: {test_result.get('error', 'Unknown')}", "camera")
     
-    if not cap.isOpened():
-        log_system_event("ERROR", "Failed to open camera", "camera")
-        camera_running = False
-        return
-    
-    log_system_event("INFO", f"Camera initialized: {FRAME_WIDTH}x{FRAME_HEIGHT}@{FPS}fps", "camera")
-    camera_running = True
-    
-    while camera_running:
-        ret, frame = cap.read()
-        if ret:
-            with frame_lock:
-                latest_frame = frame.copy()
-        else:
-            log_system_event("WARNING", "Frame capture failed", "camera")
-    
-    cap.release()
-    log_system_event("INFO", "Camera released", "camera")
+    return test_result
 
 
-def start_camera():
-    """Start camera capture in background thread."""
-    global camera_running
-    if not camera_running:
-        thread = Thread(target=camera_loop, daemon=True)
-        thread.start()
-        log_system_event("INFO", "Camera thread started", "camera")
+def capture_for_inspection(tyre_id: Optional[str] = None) -> CaptureResult:
+    """
+    Capture a single image for inspection.
+    This is triggered by PLC MarkingDone signal.
+    """
+    global last_captured_image, last_capture_time, triggered_camera
+    
+    if triggered_camera is None:
+        triggered_camera = get_camera()
+    
+    # Capture image
+    result = triggered_camera.capture(save_to_disk=True, tyre_id=tyre_id)
+    
+    # Update last captured image for dashboard display
+    if result.status == CaptureStatus.SUCCESS and result.image is not None:
+        with image_lock:
+            last_captured_image = result.image.copy()
+            last_capture_time = result.timestamp
+    
+    return result
 
 
-def stop_camera():
-    """Stop camera capture."""
-    global camera_running
-    camera_running = False
+def get_last_captured_image() -> Optional[np.ndarray]:
+    """Get the last captured image (for dashboard display)."""
+    with image_lock:
+        if last_captured_image is not None:
+            return last_captured_image.copy()
+    return None
 
 
 def load_active_calibration():
@@ -438,40 +443,42 @@ async def broadcast_inspection_update(data: Dict[str, Any]):
 def handle_plc_marking_done(instruction: PLCMarkingInstruction):
     """
     Callback handler when PLC signals marking is complete.
-    This triggers the CV inspection pipeline.
-    """
-    global latest_frame, active_calibration
+    This triggers SINGLE IMAGE CAPTURE and CV inspection pipeline.
     
-    log_system_event("INFO", f"Received marking done from PLC: {instruction.tyre_id}", "plc")
+    IMPORTANT: This captures ONE image, NOT continuous video.
+    """
+    global active_calibration
+    
+    log_system_event("INFO", f"PLC MarkingDone received for tyre: {instruction.tyre_id}", "plc")
+    plc_logger.info(f"Processing inspection for: {instruction.tyre_id}")
     
     start_time = time.time()
     
-    # Capture current frame
-    with frame_lock:
-        if latest_frame is not None:
-            frame = latest_frame.copy()
-        else:
-            log_system_event("ERROR", "No camera frame available", "plc")
-            plc = get_plc_controller()
-            plc.send_inspection_result(
-                PLCInspectionResult.REJECT,
-                marks_detected=0,
-                quality_score=0,
-                error_code=ErrorCode.CAMERA_ERROR
-            )
-            return
+    # === STEP 1: CAPTURE SINGLE IMAGE ===
+    capture_result = capture_for_inspection(tyre_id=instruction.tyre_id)
     
-    # Save captured frame
-    capture_filename = f"{instruction.tyre_id}_{int(time.time())}.jpg"
-    capture_path = os.path.join(CAPTURES_PATH, capture_filename)
-    cv2.imwrite(capture_path, frame)
+    if capture_result.status != CaptureStatus.SUCCESS:
+        log_system_event("ERROR", f"Image capture failed: {capture_result.error_message}", "camera")
+        plc = get_plc_controller()
+        plc.send_inspection_result(
+            PLCInspectionResult.REJECT,
+            marks_detected=0,
+            quality_score=0,
+            error_code=ErrorCode.CAMERA_ERROR
+        )
+        return
     
-    # Load calibration if not loaded
+    frame = capture_result.image
+    capture_path = capture_result.image_path
+    
+    plc_logger.info(f"Image captured: {capture_path} in {capture_result.capture_time_ms:.1f}ms")
+    
+    # === STEP 2: LOAD CALIBRATION ===
     if active_calibration is None:
         load_active_calibration()
     
     if active_calibration is None:
-        log_system_event("ERROR", "No calibration profile available", "plc")
+        log_system_event("ERROR", "No calibration profile available", "cv")
         plc = get_plc_controller()
         plc.send_inspection_result(
             PLCInspectionResult.REJECT,
@@ -481,7 +488,7 @@ def handle_plc_marking_done(instruction: PLCMarkingInstruction):
         )
         return
     
-    # Run CV analysis
+    # === STEP 3: RUN CV ANALYSIS ===
     try:
         detected_marks = detect_paint_marks(frame, active_calibration)
         
@@ -493,7 +500,7 @@ def handle_plc_marking_done(instruction: PLCMarkingInstruction):
             'donut_red': len([m for m in detected_marks if m['mark_type'] == 'donut' and m['color'] == 'red'])
         }
         
-        # Use expected_counts property from instruction (handles BOOL to count conversion)
+        # Get expected counts from PLC instruction (BOOL to count conversion)
         expected_counts = instruction.expected_counts
         
         # Check count match
@@ -502,7 +509,7 @@ def handle_plc_marking_done(instruction: PLCMarkingInstruction):
             for k in expected_counts.keys()
         )
         
-        # Check quality - all marks must pass
+        # Check quality - all marks must pass thresholds
         quality_pass = all(m['status'] == 'pass' for m in detected_marks) if detected_marks else True
         
         # Calculate quality metrics
@@ -609,17 +616,14 @@ async def lifespan(app: FastAPI):
     init_rate_limiter(DATABASE_PATH)
     main_logger.info("Rate limiter initialized")
     
-    # Initialize adaptive video streamer
-    video_streamer = init_video_streamer(StreamSettings(
-        quality=80,
-        target_fps=15,
-        resolution=Resolution.P720,
-        adaptive_quality=True
-    ))
-    main_logger.info("Video streamer initialized with adaptive quality")
+    # Initialize triggered camera capture (NOT continuous video)
+    camera_test = init_triggered_camera()
+    if camera_test["available"]:
+        main_logger.info(f"Triggered camera capture ready: {camera_test['actual_resolution']}")
+    else:
+        main_logger.warning(f"Camera not available on startup: {camera_test.get('error')}")
     
-    # Start camera
-    start_camera()
+    # Load calibration profile
     load_active_calibration()
     
     # Initialize PLC controller if enabled
@@ -631,15 +635,20 @@ async def lifespan(app: FastAPI):
         )
         log_system_event("INFO", f"PLC controller initialized (IP: {PLC_IP_ADDRESS})", "plc")
     else:
-        log_system_event("INFO", "PLC controller disabled", "plc")
+        log_system_event("INFO", "PLC controller disabled - simulation mode", "plc")
     
-    log_system_event("INFO", f"Apollo Vision Backend v{APP_VERSION} started", "system")
+    log_system_event("INFO", f"Apollo Vision Backend v{APP_VERSION} started (Triggered Capture Mode)", "system")
+    main_logger.info("=" * 60)
+    main_logger.info("Apollo Vision System Ready")
+    main_logger.info("Mode: TRIGGERED CAPTURE (not continuous video)")
+    main_logger.info("PLC triggers image capture via MarkingDone signal")
+    main_logger.info("=" * 60)
+    
     yield
     
     # Shutdown
     if PLC_ENABLED:
         shutdown_plc_controller()
-    stop_camera()
     main_logger.info("Apollo Vision Backend stopped")
     log_system_event("INFO", "Apollo Vision Backend stopped", "system")
 
@@ -669,8 +678,6 @@ app.add_middleware(
 def health_check():
     """Health check endpoint for system monitoring."""
     plc_status = None
-    plc_ready = False
-    plc_busy = False
     
     if PLC_ENABLED:
         plc = get_plc_controller()
@@ -681,27 +688,26 @@ def health_check():
                 "ready": plc._output_state.ready if hasattr(plc, '_output_state') else False,
                 "busy": plc._output_state.busy if hasattr(plc, '_output_state') else False,
             }
-            plc_ready = plc._output_state.ready if hasattr(plc, '_output_state') else False
-            plc_busy = plc._output_state.busy if hasattr(plc, '_output_state') else False
     
-    # Check if we have a recent frame
-    has_frame = False
-    with frame_lock:
-        has_frame = latest_frame is not None
+    # Check camera status
+    camera = get_camera()
+    camera_stats = camera.get_stats()
     
     return {
         "status": "ok",
         "timestamp": datetime.now().isoformat(),
         "version": APP_VERSION,
+        "mode": "triggered_capture",
         "camera": {
-            "active": camera_running,
-            "has_frame": has_frame,
+            "mode": "triggered_capture",
+            "available": camera_stats["total_captures"] > 0 or camera_stats["error_count"] == 0,
+            "total_captures": camera_stats["total_captures"],
+            "last_capture": camera_stats["last_capture"]["timestamp"] if camera_stats["last_capture"] else None,
         },
         "plc": plc_status,
         "database": {
-            "connected": True,  # If we got here, DB is working
+            "connected": True,
         },
-        "migrations": check_migrations(),
     }
 
 
@@ -742,100 +748,113 @@ def system_status():
     }
 
 
-def generate_frames():
-    """Generator for video streaming - basic version."""
-    global latest_frame
-    while True:
-        with frame_lock:
-            if latest_frame is not None:
-                frame = latest_frame.copy()
-            else:
-                # Generate placeholder frame if no camera
-                frame = np.zeros((480, 640, 3), dtype=np.uint8)
-                cv2.putText(frame, "No Camera Feed", (200, 240), 
-                           cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
-        
-        _, buffer = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
-        yield (b'--frame\r\n'
-               b'Content-Type: image/jpeg\r\n\r\n' + buffer.tobytes() + b'\r\n')
+# ============== IMAGE ENDPOINTS (NOT VIDEO) ==============
+# The dashboard shows the LAST CAPTURED IMAGE, not a live video feed
 
-
-def get_current_frame() -> Optional[np.ndarray]:
-    """Get current frame (for adaptive streamer)."""
-    global latest_frame
-    with frame_lock:
-        if latest_frame is not None:
-            return latest_frame.copy()
-        # Generate placeholder frame if no camera
-        frame = np.zeros((480, 640, 3), dtype=np.uint8)
-        cv2.putText(frame, "No Camera Feed", (200, 240), 
-                   cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
-        return frame
-
-
-@app.get("/api/video/stream")
-def video_stream(request: Request, quality: Optional[int] = None, resolution: Optional[str] = None):
+@app.get("/api/image/last")
+def get_last_image(quality: int = 80):
     """
-    Live video stream endpoint with adaptive quality.
+    Get the last captured inspection image.
     
-    Query params:
-    - quality: JPEG quality 1-100 (optional, uses adaptive if not set)
-    - resolution: 480p, 720p, 1080p (optional)
+    This is NOT a live video feed. It returns the most recent image
+    captured during an inspection triggered by PLC MarkingDone signal.
+    
+    The dashboard should poll this endpoint to show the "current view".
     """
-    streamer = get_video_streamer()
-    client_id = f"{get_client_ip(request)}:{time.time()}"
+    image = get_last_captured_image()
     
-    # Update settings if provided
-    if quality is not None or resolution is not None:
-        streamer.update_settings(
-            quality=quality,
-            resolution=resolution
+    if image is not None:
+        _, buffer = cv2.imencode('.jpg', image, [cv2.IMWRITE_JPEG_QUALITY, quality])
+        return StreamingResponse(
+            iter([buffer.tobytes()]),
+            media_type="image/jpeg",
+            headers={
+                "X-Capture-Mode": "triggered",
+                "X-Last-Capture": last_capture_time.isoformat() if last_capture_time else "never"
+            }
         )
     
+    # Return placeholder if no capture yet
+    placeholder = np.zeros((480, 640, 3), dtype=np.uint8)
+    cv2.putText(placeholder, "Awaiting First Capture", (120, 220), 
+               cv2.FONT_HERSHEY_SIMPLEX, 1, (100, 100, 100), 2)
+    cv2.putText(placeholder, "PLC trigger required", (160, 260), 
+               cv2.FONT_HERSHEY_SIMPLEX, 0.7, (80, 80, 80), 1)
+    _, buffer = cv2.imencode('.jpg', placeholder, [cv2.IMWRITE_JPEG_QUALITY, quality])
     return StreamingResponse(
-        streamer.generate_stream(client_id, get_current_frame),
-        media_type="multipart/x-mixed-replace; boundary=frame"
+        iter([buffer.tobytes()]),
+        media_type="image/jpeg",
+        headers={"X-Capture-Mode": "placeholder"}
     )
 
 
-@app.get("/api/video/stream/stats")
-def video_stream_stats():
-    """Get video streaming statistics."""
-    streamer = get_video_streamer()
-    return streamer.get_stream_stats()
-
-
-@app.post("/api/video/settings")
-def update_video_settings(
-    quality: Optional[int] = None,
-    target_fps: Optional[int] = None,
-    resolution: Optional[str] = None,
-    adaptive_quality: Optional[bool] = None
-):
-    """Update video streaming settings."""
-    streamer = get_video_streamer()
-    streamer.update_settings(
-        quality=quality,
-        target_fps=target_fps,
-        resolution=resolution,
-        adaptive_quality=adaptive_quality
+@app.get("/api/image/capture")
+def manual_capture(quality: int = 90):
+    """
+    Manually trigger a camera capture (for testing without PLC).
+    
+    This is for testing/debugging only. In production, captures are
+    triggered by PLC MarkingDone signal.
+    """
+    result = capture_for_inspection(tyre_id=f"MANUAL-{int(time.time())}")
+    
+    if result.status == CaptureStatus.SUCCESS and result.image is not None:
+        _, buffer = cv2.imencode('.jpg', result.image, [cv2.IMWRITE_JPEG_QUALITY, quality])
+        return StreamingResponse(
+            iter([buffer.tobytes()]),
+            media_type="image/jpeg",
+            headers={
+                "X-Capture-Time-Ms": str(round(result.capture_time_ms, 2)),
+                "X-Image-Path": result.image_path or ""
+            }
+        )
+    
+    raise HTTPException(
+        status_code=503, 
+        detail=f"Capture failed: {result.error_message}"
     )
-    return {"status": "updated", "settings": streamer.get_stream_stats()["settings"]}
+
+
+@app.get("/api/camera/status")
+def camera_status():
+    """Get camera status and statistics."""
+    camera = get_camera()
+    stats = camera.get_stats()
+    
+    return {
+        "mode": "triggered_capture",
+        "description": "Camera captures single image on PLC trigger (not continuous video)",
+        **stats,
+        "last_capture_time": last_capture_time.isoformat() if last_capture_time else None
+    }
+
+
+@app.get("/api/camera/test")
+def camera_test():
+    """Test camera connection and capture capability."""
+    camera = get_camera()
+    return camera.test_camera()
+
+
+# Legacy endpoint for backwards compatibility - returns last captured image
+@app.get("/api/video/stream")
+def video_stream():
+    """
+    DEPRECATED: Returns last captured image, not a video stream.
+    
+    This system uses TRIGGERED CAPTURE, not continuous video.
+    Use /api/image/last instead.
+    """
+    return get_last_image(quality=80)
 
 
 @app.get("/api/video/snapshot")
-def video_snapshot(quality: int = 90, resolution: Optional[str] = None):
-    """Get current frame as JPEG with optional quality/resolution."""
-    global latest_frame
-    with frame_lock:
-        if latest_frame is not None:
-            streamer = get_video_streamer()
-            jpeg_bytes = streamer.get_single_frame(latest_frame, quality, resolution)
-            return StreamingResponse(
-                iter([jpeg_bytes]),
-                media_type="image/jpeg"
-            )
-    raise HTTPException(status_code=503, detail="No frame available")
+def video_snapshot(quality: int = 90):
+    """
+    Get last captured image (legacy endpoint name).
+    Redirects to /api/image/last
+    """
+    return get_last_image(quality=quality)
 
 
 @app.get("/api/detections")

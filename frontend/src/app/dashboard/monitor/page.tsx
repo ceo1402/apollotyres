@@ -641,26 +641,23 @@ export default function MonitorPage() {
         <div className="flex-1 grid grid-cols-12 gap-4 min-h-0">
           {/* Left Column - Camera Feed & PLC */}
           <div className="col-span-5 flex flex-col gap-4">
-            {/* Live Camera Feed */}
+            {/* Last Captured Image (NOT Live Video) */}
             <div className="flex-1 bg-[#1a1a1a] border border-[#333] rounded-xl overflow-hidden">
               <div className="flex items-center justify-between px-4 py-2 border-b border-[#333]">
                 <div className="flex items-center gap-2">
-                  <span className={`w-2 h-2 rounded-full ${plcStatus?.output_state?.busy ? 'bg-red-500 animate-pulse' : 'bg-gray-500'}`} />
-                  <span className="text-sm font-medium text-white">Live Camera Feed</span>
+                  <span className={`w-2 h-2 rounded-full ${plcStatus?.output_state?.busy ? 'bg-red-500 animate-pulse' : 'bg-green-500'}`} />
+                  <span className="text-sm font-medium text-white">Last Captured Image</span>
                 </div>
-                <span className="text-xs text-gray-500">Logitech C922 Pro • 1920×1080</span>
+                <span className="text-xs text-gray-500">Triggered Capture • 1920×1080</span>
               </div>
               <div className="relative aspect-video bg-black flex items-center justify-center">
-                {systemStatus?.camera?.active ? (
-                  <img src="http://localhost:8000/api/video/stream" alt="Live Feed" className="w-full h-full object-contain" />
-                ) : (
-                  <div className="text-center">
-                    <svg className="w-16 h-16 mx-auto text-gray-700 mb-2" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M15 10l4.553-2.276A1 1 0 0121 8.618v6.764a1 1 0 01-1.447.894L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z" />
-                    </svg>
-                    <p className="text-gray-600 text-sm">Camera not connected</p>
-                  </div>
-                )}
+                {/* Static image - refreshes on new capture, NOT a video stream */}
+                <img 
+                  src={`http://localhost:8000/api/image/last?t=${Date.now()}`} 
+                  alt="Last Capture" 
+                  className="w-full h-full object-contain"
+                  key={currentResult?.timestamp || 'initial'}
+                />
                 {currentResult?.detected_marks && (
                   <div className="absolute inset-0 pointer-events-none">
                     {currentResult.detected_marks.map((mark, idx) => (
@@ -674,6 +671,10 @@ export default function MonitorPage() {
                     ))}
                   </div>
                 )}
+                {/* Capture mode indicator */}
+                <div className="absolute top-2 right-2 bg-black/70 px-2 py-1 rounded text-xs text-gray-300">
+                  📷 Triggered Capture Mode
+                </div>
               </div>
             </div>
             
